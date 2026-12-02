@@ -9,6 +9,9 @@ Telegram-бот дома ул. Керченская 11.
                   вида -100xxxxxxxxxx. Бот должен быть админом канала      (обязательно)
     DB_PATH     - путь к файлу базы, например /data/house.db             (необязательно)
     PHONE_ZHEK  - номер ЖЭК 902                                          (необязательно)
+
+Команда админа (в личке с ботом): /post_menu — публикует в канале пост с кнопкой
+«Открыть бота». Для этого у бота в канале должно быть право публиковать сообщения.
 """
 
 import asyncio
@@ -28,7 +31,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
+from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
+                      ReplyKeyboardMarkup, Update)
 from telegram.constants import ChatMemberStatus, ParseMode
 from telegram.error import Conflict, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
@@ -383,6 +387,26 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Выберите действие:", reply_markup=MAIN_KB)
 
 
+async def cmd_post_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/post_menu — публикует в канале пост с кнопкой «Открыть бота» (только для ADMIN_IDS)."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    me = await context.bot.get_me()
+    try:
+        await context.bot.send_message(
+            CHANNEL_ID,
+            "🏠 Бот дома ул. Керченская 11: заявки 1551, остаток денег на нужды дома, телефоны.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🤖 Открыть бота", url=f"https://t.me/{me.username}?start=menu")]]
+            ),
+        )
+        await update.message.reply_text("✅ Пост с кнопкой опубликован в канале.")
+    except TelegramError as e:
+        await update.message.reply_text(
+            f"Не удалось опубликовать: {e}\nПроверьте, что бот — админ канала с правом публиковать сообщения."
+        )
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     if isinstance(context.error, Conflict):
         log.warning("Conflict: с этим токеном ещё работает другой экземпляр бота")
@@ -451,6 +475,7 @@ def main():
     private = filters.ChatType.PRIVATE
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", on_text, filters=private))
+    app.add_handler(CommandHandler("post_menu", cmd_post_menu, filters=private))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & private, on_text))
     app.add_error_handler(on_error)
 
