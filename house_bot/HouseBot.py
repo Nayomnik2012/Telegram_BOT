@@ -71,12 +71,15 @@ BACKUP_PREFIX = "house-backup-"
 BTN_REQUESTS = "📝 Показать все заявки по дому"
 BTN_MONEY = "💵 Остаток денег на нужды дома"
 BTN_PHONES = "📞 Телефоны"
+BTN_BACK = "⬅️ Назад"
 
 MAIN_KB = ReplyKeyboardMarkup(
     [[KeyboardButton(BTN_REQUESTS)], [KeyboardButton(BTN_MONEY)], [KeyboardButton(BTN_PHONES)]],
     resize_keyboard=True, is_persistent=True,
 )
-PHONES_KB = ReplyKeyboardMarkup([[KeyboardButton(b)] for b in PHONES], resize_keyboard=True)
+PHONES_KB = ReplyKeyboardMarkup(
+    [[KeyboardButton(b)] for b in PHONES] + [[KeyboardButton(BTN_BACK)]], resize_keyboard=True
+)
 
 HTML = ParseMode.HTML
 esc = html.escape
@@ -383,7 +386,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Выберите:", reply_markup=PHONES_KB)
     elif text in PHONES:
         await call_phone(update, text)
-    else:
+    else:  # «Назад», /start и любой другой текст — главное меню
         await update.message.reply_text("Выберите действие:", reply_markup=MAIN_KB)
 
 
