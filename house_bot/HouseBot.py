@@ -10,8 +10,19 @@ Telegram-бот дома ул. Керченская 11.
     DB_PATH     - путь к файлу базы, например /data/house.db             (необязательно)
     PHONE_ZHEK  - номер ЖЭК 902                                          (необязательно)
 
-Команда админа (в личке с ботом): /post_menu — публикует в канале пост с кнопкой
-«Открыть бота». Для этого у бота в канале должно быть право публиковать сообщения.
+Заявки 1551 хранятся за 3 месяца (текущий + 2 архивных), более старые удаляются.
+Кнопка «Показать все заявки» выводит текущий месяц, под списком — кнопки архивных месяцев.
+
+Команды админа (в личке с ботом):
+    /post_menu — публикует в канале пост с кнопкой «Открыть бота».
+                 Для этого у бота в канале должно быть право публиковать сообщения.
+    /stats     — статистика посещений за сегодня (на текущий момент).
+
+Статистика: бот записывает, кто и какие разделы открывает. Каждый день в 10:00 (Киев)
+админам приходит отчёт за вчера: уникальные пользователи, новые, заходы по разделам.
+Действия самих админов в статистику не попадают (STATS_EXCLUDE_ADMINS=0 — учитывать).
+Журнал посещений хранится 90 дней. После отчёта база копируется админам, чтобы
+статистика не пропала при сбросе диска на Render.
 """
 
 import asyncio
@@ -26,7 +37,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -35,7 +46,8 @@ from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton
                       ReplyKeyboardMarkup, Update)
 from telegram.constants import ChatMemberStatus, ParseMode
 from telegram.error import Conflict, TelegramError
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
+                          MessageHandler, filters)
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -53,6 +65,13 @@ POLL_HOURS = (4, 8, 13, 18, 22)  # опрос API 1551 по Киеву
 API_URL = "https://data.1551.gov.ua/api/data/file/{year}/{month}"
 STREET = "вул. Керченська"
 HOUSE = "11"
+KEEP_MONTHS = 3  # сколько месяцев заявок хранить: текущий + 2 архивных
+REPORT_HOUR = 10  # ежедневный отчёт статистики админам, час по Киеву
+STATS_KEEP_DAYS = 90  # сколько дней хранить журнал посещений
+STATS_EXCLUDE_ADMINS = os.environ.get("STATS_EXCLUDE_ADMINS", "1") != "0"
+
+MONTHS_RU = ("Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+             "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь")
 
 SHEET_ID = "1HQO7OxGDE35AfrdlGAhTP9j--kqPRQn6HbqNG7kxLwQ"
 SHEET_GID = "0"
@@ -104,6 +123,25 @@ def ensure_schema() -> None:
             result        TEXT                  -- Результат исполнения
         );
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+        CREATE INDEX IF NOT EXISTS idx_requests_date ON requests(received_date);
+
+        -- Статистика: каждое открытие раздела
+        CREATE TABLE IF NOT EXISTS visits (
+            id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts       TEXT,     -- время по Киеву, ISO
+            day      TEXT,     -- день по Киеву (YYYY-MM-DD)
+            user_id  INTEGER,
+            section  TEXT      -- раздел: start, requests, archive, money, phones, phone:<кнопка>, menu, denied
+        );
+        CREATE INDEX IF NOT EXISTS idx_visits_day ON visits(day);
+        -- Пользователи бота (только участники канала): когда впервые и последний раз заходили
+        CREATE TABLE IF NOT EXISTS bot_users (
+            user_id    INTEGER PRIMARY KEY,
+            first_seen TEXT,
+            last_seen  TEXT,
+            username   TEXT,
+            full_name  TEXT
+        );
         """
     )
     db.commit()
@@ -117,11 +155,14 @@ def db_is_empty() -> bool:
     return db.execute("SELECT 1 FROM requests LIMIT 1").fetchone() is None
 
 
-def save_requests(rows: list[dict]) -> int:
-    """Добавляет новые заявки и обновляет изменившиеся. Возвращает число изменений."""
+def save_requests(rows: list[dict], insert: bool = True) -> int:
+    """Добавляет новые заявки и обновляет изменившиеся. Возвращает число изменений.
+    insert=False — только обновляет заявки, которые уже есть в базе (для архивных месяцев)."""
     changed = 0
     for r in rows:
         old = db.execute("SELECT * FROM requests WHERE id=?", (r["id"],)).fetchone()
+        if not old and not insert:
+            continue
         if old and all(old[f] == r[f] for f in FIELDS):
             continue
         db.execute(
@@ -137,6 +178,51 @@ def save_requests(rows: list[dict]) -> int:
     return changed
 
 
+Month = tuple[int, int]  # (год, месяц)
+
+
+def shift_month(ym: Month, delta: int) -> Month:
+    y, m = ym
+    idx = y * 12 + (m - 1) + delta
+    return idx // 12, idx % 12 + 1
+
+
+def month_start(ym: Month) -> str:
+    return f"{ym[0]:04d}-{ym[1]:02d}-01"
+
+
+def window_months(now: datetime | None = None) -> list[Month]:
+    """Хранимые месяцы: [текущий, прошлый, позапрошлый]."""
+    now = now or datetime.now(TZ)
+    cur = (now.year, now.month)
+    return [shift_month(cur, -i) for i in range(KEEP_MONTHS)]
+
+
+def requests_for_month(ym: Month) -> list[sqlite3.Row]:
+    return db.execute(
+        "SELECT * FROM requests WHERE received_date >= ? AND received_date < ? "
+        "ORDER BY received_date DESC, id DESC",
+        (month_start(ym), month_start(shift_month(ym, 1))),
+    ).fetchall()
+
+
+def month_has_data(ym: Month) -> bool:
+    return db.execute(
+        "SELECT 1 FROM requests WHERE received_date >= ? AND received_date < ? LIMIT 1",
+        (month_start(ym), month_start(shift_month(ym, 1))),
+    ).fetchone() is not None
+
+
+def purge_old(now: datetime | None = None) -> int:
+    """Удаляет заявки старше KEEP_MONTHS месяцев. Возвращает число удалённых."""
+    cutoff = month_start(window_months(now)[-1])
+    cur = db.execute("DELETE FROM requests WHERE received_date < ?", (cutoff,))
+    db.commit()
+    if cur.rowcount:
+        log.info("Удалено старых заявок (до %s): %d", cutoff, cur.rowcount)
+    return cur.rowcount
+
+
 def get_setting(key: str) -> str:
     row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
     return row["value"] if row else ""
@@ -150,6 +236,191 @@ def set_setting(key: str, value: str) -> None:
     db.commit()
 
 
+# ───────────────────────── Статистика посещений ─────────────────────────
+
+SECTION_NAMES = {
+    "start": "▶️ Запуск бота (/start)",
+    "requests": "📝 Заявки — текущий месяц",
+    "archive": "📁 Заявки — архивные месяцы",
+    "money": "💵 Остаток денег",
+    "phones": "📞 Телефоны (список)",
+    "menu": "⬅️ Назад / главное меню",
+}
+
+
+def section_title(section: str) -> str:
+    if section.startswith("phone:"):
+        return "   └ " + section[len("phone:"):]
+    return SECTION_NAMES.get(section, section)
+
+
+def record_visit(user, section: str) -> None:
+    """Записывает заход пользователя в раздел. Ошибки статистики не мешают работе бота."""
+    if user is None or (STATS_EXCLUDE_ADMINS and user.id in ADMIN_IDS):
+        return
+    now = datetime.now(TZ)
+    day = now.strftime("%Y-%m-%d")
+    try:
+        db.execute(
+            "INSERT INTO visits(ts, day, user_id, section) VALUES (?, ?, ?, ?)",
+            (now.isoformat(timespec="seconds"), day, user.id, section),
+        )
+        if section != "denied":  # не участников канала в пользователи бота не записываем
+            db.execute(
+                "INSERT INTO bot_users(user_id, first_seen, last_seen, username, full_name) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+                "last_seen=excluded.last_seen, username=excluded.username, full_name=excluded.full_name",
+                (user.id, day, day, user.username or "", user.full_name or ""),
+            )
+        db.commit()
+    except sqlite3.Error:
+        log.exception("Статистика: не удалось записать заход")
+
+
+def purge_old_visits() -> None:
+    cutoff = (datetime.now(TZ).date() - timedelta(days=STATS_KEEP_DAYS)).isoformat()
+    cur = db.execute("DELETE FROM visits WHERE day < ?", (cutoff,))
+    db.commit()
+    if cur.rowcount:
+        log.info("Статистика: удалено старых записей (до %s): %d", cutoff, cur.rowcount)
+
+
+def sort_sections(rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
+    """Порядок как в меню бота; номера телефонов — сразу под разделом «Телефоны»."""
+    order = list(SECTION_NAMES) + [f"phone:{p}" for p in PHONES]
+    rank = {s: i for i, s in enumerate(order)}
+    return sorted(rows, key=lambda r: rank.get(r["section"], len(order)))
+
+
+def build_report(day: str, title: str) -> str:
+    d = date.fromisoformat(day)
+    week_from = (d - timedelta(days=6)).isoformat()
+    total = db.execute(
+        "SELECT COUNT(*) AS c, COUNT(DISTINCT user_id) AS u FROM visits WHERE day=? AND section!='denied'",
+        (day,),
+    ).fetchone()
+    new_users = db.execute("SELECT COUNT(*) FROM bot_users WHERE first_seen=?", (day,)).fetchone()[0]
+    denied = db.execute(
+        "SELECT COUNT(DISTINCT user_id) FROM visits WHERE day=? AND section='denied'", (day,)
+    ).fetchone()[0]
+    week_users = db.execute(
+        "SELECT COUNT(DISTINCT user_id) FROM visits WHERE day BETWEEN ? AND ? AND section!='denied'",
+        (week_from, day),
+    ).fetchone()[0]
+    all_users = db.execute("SELECT COUNT(*) FROM bot_users").fetchone()[0]
+    sections = sort_sections(db.execute(
+        "SELECT section, COUNT(*) AS c, COUNT(DISTINCT user_id) AS u FROM visits "
+        "WHERE day=? AND section!='denied' GROUP BY section",
+        (day,),
+    ).fetchall())
+
+    lines = [
+        f"📊 <b>{esc(title)} · {d.strftime('%d.%m.%Y')}</b>",
+        "",
+        f"👥 Уникальных пользователей: <b>{total['u']}</b>",
+        f"🆕 Новых (зашли впервые): <b>{new_users}</b>",
+        f"👆 Всего заходов в разделы: <b>{total['c']}</b>",
+    ]
+    if denied:
+        lines.append(f"⛔ Не участники канала (доступ закрыт): {denied}")
+    lines += ["", "<b>Разделы</b> — уникальных / заходов:"]
+    if sections:
+        lines += [f"{esc(section_title(r['section']))} — <b>{r['u']}</b> / {r['c']}" for r in sections]
+    else:
+        lines.append("Заходов не было.")
+    lines += [
+        "",
+        f"📅 Уникальных за 7 дней: <b>{week_users}</b>",
+        f"🗂 Всего пользователей бота: <b>{all_users}</b>",
+    ]
+    return "\n".join(lines)
+
+
+def short_section(section: str) -> str:
+    """Короткое имя раздела для списка пользователей (без эмодзи и пояснений)."""
+    if section.startswith("phone:"):
+        return "тел. " + section[len("phone:"):].split(" ", 1)[-1]
+    return {
+        "start": "старт", "requests": "заявки", "archive": "архив заявок",
+        "money": "деньги", "phones": "телефоны", "menu": "меню", "denied": "отказ",
+    }.get(section, section)
+
+
+def build_users_report(day: str) -> list[str]:
+    """Кто заходил за день и куда. Возвращает список строк (по одной на пользователя)."""
+    rows = db.execute(
+        "SELECT v.user_id, v.section, COUNT(*) AS c, MIN(v.ts) AS first_ts, MAX(v.ts) AS last_ts, "
+        "u.username, u.full_name FROM visits v LEFT JOIN bot_users u ON u.user_id = v.user_id "
+        "WHERE v.day=? GROUP BY v.user_id, v.section",
+        (day,),
+    ).fetchall()
+    users: dict[int, dict] = {}
+    for r in rows:
+        u = users.setdefault(r["user_id"], {
+            "name": r["full_name"] or "", "username": r["username"] or "",
+            "sections": [], "total": 0, "last": "", "denied": False,
+        })
+        if r["section"] == "denied":
+            u["denied"] = True
+            continue
+        u["sections"].append(r)
+        u["total"] += r["c"]
+        u["last"] = max(u["last"], r["last_ts"])
+
+    lines = []
+    members = sorted((x for x in users.items() if x[1]["sections"]), key=lambda x: x[1]["last"], reverse=True)
+    for i, (uid, u) in enumerate(members, 1):
+        name = esc(u["name"] or f"ID {uid}")
+        who = f'<a href="tg://user?id={uid}">{name}</a>'
+        if u["username"]:
+            who += f" @{esc(u['username'])}"
+        secs = ", ".join(
+            f"{esc(short_section(r['section']))}" + (f" ×{r['c']}" if r["c"] > 1 else "")
+            for r in sort_sections(u["sections"])
+        )
+        lines.append(f"{i}. {who} · {u['last'][11:16]}\n    {secs}")
+    outsiders = [uid for uid, u in users.items() if u["denied"] and not u["sections"]]
+    if outsiders:
+        lines.append("⛔ <b>Не участники канала:</b> " + ", ".join(
+            f'<a href="tg://user?id={uid}">ID {uid}</a>' for uid in outsiders))
+    return lines
+
+
+async def send_daily_report(bot, day: str) -> None:
+    text = build_report(day, "Статистика бота за вчера")
+    purge_old_visits()
+    set_setting("stats_report_day", day)
+    await backup_to_admins(bot)  # статистика попадает в закреплённую копию
+    for admin_id in sorted(ADMIN_IDS):
+        try:
+            await bot.send_message(admin_id, text, parse_mode=HTML)
+        except TelegramError as e:
+            log.warning("Отчёт не отправлен %s: %s", admin_id, e)
+    log.info("Статистика: отчёт за %s отправлен", day)
+
+
+def next_report(now: datetime) -> datetime:
+    slot = now.replace(hour=REPORT_HOUR, minute=0, second=0, microsecond=0)
+    return slot if slot > now else slot + timedelta(days=1)
+
+
+async def report_loop(bot) -> None:
+    """Каждый день в REPORT_HOUR:00 — отчёт за вчера. Если бот перезапускался
+    и пропустил 10:00, отчёт уходит сразу после старта (но не дважды за день)."""
+    if not get_setting("stats_report_day"):  # первый запуск: за прошлые дни данных нет
+        set_setting("stats_report_day", (datetime.now(TZ).date() - timedelta(days=1)).isoformat())
+    while True:
+        now = datetime.now(TZ)
+        yesterday = (now.date() - timedelta(days=1)).isoformat()
+        if now.hour >= REPORT_HOUR and get_setting("stats_report_day") < yesterday:
+            try:
+                await send_daily_report(bot, yesterday)
+            except Exception:
+                log.exception("Статистика: ошибка отправки отчёта")
+        now = datetime.now(TZ)
+        await asyncio.sleep(max(1.0, (next_report(now) - now).total_seconds()))
+
+
 # ───────────────────────── API 1551 ─────────────────────────
 
 
@@ -159,10 +430,9 @@ def _http_get(url: str, timeout: int) -> tuple[int, bytes]:
         return resp.status, resp.read()
 
 
-def fetch_1551() -> list[dict] | None:
-    """Заявки по дому за текущий год и месяц. None — API не ответил."""
-    now = datetime.now(TZ)
-    url = API_URL.format(year=now.year, month=now.month)
+def fetch_1551(ym: Month) -> list[dict] | None:
+    """Заявки по дому за указанный год и месяц. None — API не ответил."""
+    url = API_URL.format(year=ym[0], month=ym[1])
     try:
         status, body = _http_get(url, timeout=180)
         data = json.loads(body)
@@ -194,10 +464,21 @@ def fetch_1551() -> list[dict] | None:
 
 
 async def poll_1551(bot) -> None:
-    rows = await asyncio.to_thread(fetch_1551)
-    if rows is None:
-        return
-    if save_requests(rows):
+    """Опрашивает 1551: текущий месяц — добавляет новые заявки и обновляет статусы;
+    архивные месяцы — только обновляет статусы заявок, которые уже есть в базе
+    (новые за прошлые месяцы не докачиваются). Удаляет данные старше 3 месяцев."""
+    changed = purge_old()
+    current, *archive = window_months()
+    rows = await asyncio.to_thread(fetch_1551, current)
+    if rows is not None:
+        changed += save_requests(rows)
+    for ym in archive:
+        if not month_has_data(ym):  # в архиве за этот месяц ничего нет — не качаем
+            continue
+        rows = await asyncio.to_thread(fetch_1551, ym)
+        if rows is not None:
+            changed += save_requests(rows, insert=False)
+    if changed:
         await backup_to_admins(bot)
 
 
@@ -210,8 +491,13 @@ def next_poll(now: datetime) -> datetime:
 
 
 async def poll_loop(bot) -> None:
-    if db_is_empty():  # первый запуск без копии — сразу заполняем базу
-        await poll_1551(bot)
+    try:
+        if db_is_empty():  # первый запуск без копии — сразу заполняем текущий месяц
+            await poll_1551(bot)
+        elif purge_old():  # при старте убираем заявки старше 3 месяцев
+            await backup_to_admins(bot)
+    except Exception:
+        log.exception("1551: ошибка первичного опроса")
     while True:
         now = datetime.now(TZ)
         await asyncio.sleep(max(1.0, (next_poll(now) - now).total_seconds()))
@@ -338,12 +624,36 @@ def card(r) -> str:
     )
 
 
-async def show_requests(update: Update):
-    rows = db.execute("SELECT * FROM requests ORDER BY received_date DESC, id DESC").fetchall()
-    text = "⚠️ <b>Внимание! данные в службе 1551 обновляются раз в день:</b>\n"
+def month_title(ym: Month) -> str:
+    return f"{MONTHS_RU[ym[1] - 1]} {ym[0]}"
+
+
+def months_kb(shown: Month) -> InlineKeyboardMarkup:
+    """Кнопки под списком: остальные месяцы из хранимых трёх."""
+    months = window_months()
+    rows = []
+    for ym in months:
+        if ym == shown:
+            continue
+        if ym == months[0]:
+            label = f"📅 {ym[0]} {MONTHS_RU[ym[1] - 1]} (текущий)"
+        else:
+            label = f"📁 {ym[0]} {MONTHS_RU[ym[1] - 1]}"
+        rows.append([InlineKeyboardButton(label, callback_data=f"month:{ym[0]:04d}-{ym[1]:02d}")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def send_month(bot, chat_id: int, ym: Month) -> None:
+    """Список заявок за месяц; под последним сообщением — кнопки других месяцев."""
+    is_current = ym == window_months()[0]
+    rows = requests_for_month(ym)
+    text = (
+        "⚠️ <b>Внимание! данные в службе 1551 обновляются раз в день:</b>\n"
+        f"\n🗓 <b>{month_title(ym)}</b>{'' if is_current else ' (архив)'}"
+        f" · заявок: {len(rows)}\n" + "—" * 12
+    )
     if not rows:
-        await update.message.reply_text(text + "\nЗаявок по дому пока нет.", parse_mode=HTML, reply_markup=MAIN_KB)
-        return
+        text += "\nЗаявок по дому за этот месяц нет."
     chunks = []
     for r in rows:  # лимит сообщения Telegram — 4096 символов
         part = "\n" + card(r) + "\n" + "—" * 12
@@ -352,8 +662,32 @@ async def show_requests(update: Update):
             text = ""
         text += part
     chunks.append(text)
-    for chunk in chunks:
-        await update.message.reply_text(chunk, parse_mode=HTML, reply_markup=MAIN_KB)
+    kb = months_kb(ym)
+    for i, chunk in enumerate(chunks):
+        last = i == len(chunks) - 1
+        await bot.send_message(chat_id, chunk, parse_mode=HTML, reply_markup=kb if last else MAIN_KB)
+
+
+async def show_requests(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await send_month(context.bot, update.effective_chat.id, window_months()[0])
+
+
+async def on_month(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Нажатие на кнопку месяца под списком заявок."""
+    query = update.callback_query
+    user = update.effective_user
+    if not await is_member(context.bot, user.id):
+        record_visit(user, "denied")
+        await query.answer("⛔ Бот доступен только участникам канала дома.", show_alert=True)
+        return
+    y, m = map(int, query.data.split(":", 1)[1].split("-"))
+    months = window_months()
+    if (y, m) not in months:
+        await query.answer("Этот месяц уже удалён: храним заявки за последние 3 месяца.", show_alert=True)
+        return
+    record_visit(user, "requests" if (y, m) == months[0] else "archive")
+    await query.answer()
+    await send_month(context.bot, update.effective_chat.id, (y, m))
 
 
 async def show_money(update: Update):
@@ -371,15 +705,32 @@ async def call_phone(update: Update, label: str):
     await update.message.reply_contact(phone_number=phone, first_name=name, reply_markup=MAIN_KB)
 
 
+def text_section(text: str) -> str:
+    if text.startswith("/start"):
+        return "start"
+    if text == BTN_REQUESTS:
+        return "requests"
+    if text == BTN_MONEY:
+        return "money"
+    if text == BTN_PHONES:
+        return "phones"
+    if text in PHONES:
+        return f"phone:{text}"
+    return "menu"
+
+
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_member(context.bot, update.effective_user.id):
+    user = update.effective_user
+    text = update.message.text or ""
+    if not await is_member(context.bot, user.id):
+        record_visit(user, "denied")
         await update.message.reply_text(
             "⛔ Бот доступен только участникам канала «Канал новостей дома ул. Керченская 11»."
         )
         return
-    text = update.message.text
+    record_visit(user, text_section(text))
     if text == BTN_REQUESTS:
-        await show_requests(update)
+        await show_requests(update, context)
     elif text == BTN_MONEY:
         await show_money(update)
     elif text == BTN_PHONES:
@@ -408,6 +759,28 @@ async def cmd_post_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"Не удалось опубликовать: {e}\nПроверьте, что бот — админ канала с правом публиковать сообщения."
         )
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/stats — статистика за сегодня на текущий момент (только для ADMIN_IDS)."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    text = build_report(today, "Статистика бота за сегодня")
+    text += f"\n\n<i>Ежедневный отчёт за вчера приходит в {REPORT_HOUR:02d}:00.</i>"
+    await update.message.reply_text(text, parse_mode=HTML)
+
+    users = build_users_report(today)
+    if not users:
+        return
+    # Список может быть длинным — режем по лимиту Telegram (4096 символов)
+    chunk = "👤 <b>Кто заходил сегодня</b> (последний заход · разделы):\n"
+    for line in users:
+        if len(chunk) + len(line) + 2 > 3900:
+            await update.message.reply_text(chunk, parse_mode=HTML, disable_web_page_preview=True)
+            chunk = ""
+        chunk += "\n" + line
+    await update.message.reply_text(chunk, parse_mode=HTML, disable_web_page_preview=True)
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -467,6 +840,8 @@ async def post_init(app: Application) -> None:
         log.exception("Автовосстановление не удалось")
     app.bot_data["poll_task"] = asyncio.create_task(poll_loop(app.bot))
     log.info("Опрос 1551 в %s (Киев)", ", ".join(f"{h:02d}:00" for h in POLL_HOURS))
+    app.bot_data["report_task"] = asyncio.create_task(report_loop(app.bot))
+    log.info("Отчёт статистики админам ежедневно в %02d:00 (Киев)", REPORT_HOUR)
 
 
 def main():
@@ -479,7 +854,9 @@ def main():
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", on_text, filters=private))
     app.add_handler(CommandHandler("post_menu", cmd_post_menu, filters=private))
+    app.add_handler(CommandHandler("stats", cmd_stats, filters=private))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & private, on_text))
+    app.add_handler(CallbackQueryHandler(on_month, pattern=r"^month:\d{4}-\d{2}$"))
     app.add_error_handler(on_error)
 
     log.info("Бот запущен. БД: %s", DB_PATH)
