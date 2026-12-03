@@ -16,7 +16,10 @@ Telegram-бот дома ул. Керченская 11.
 Команды админа (в личке с ботом):
     /post_menu — публикует в канале пост с кнопкой «Открыть бота».
                  Для этого у бота в канале должно быть право публиковать сообщения.
-    /stats     — статистика посещений за сегодня (на текущий момент).
+    /stats     — статистика посещений за сегодня (только владельцу бота).
+
+Кнопка «📊 Статистика» в меню видна только владельцу бота (ID из ADMIN_IDS).
+Под сводкой: «👤 Кто заходил» и переход по дням ◀️ ▶️.
 
 Статистика: бот записывает, кто и какие разделы открывает. Каждый день в 10:00 (Киев)
 админам приходит отчёт за вчера: уникальные пользователи, новые, заходы по разделам.
@@ -91,9 +94,15 @@ BTN_REQUESTS = "📝 Показать все заявки по дому"
 BTN_MONEY = "💵 Остаток денег на нужды дома"
 BTN_PHONES = "📞 Телефоны"
 BTN_BACK = "⬅️ Назад"
+BTN_STATS = "📊 Статистика"  # видна только владельцу бота
 
 MAIN_KB = ReplyKeyboardMarkup(
     [[KeyboardButton(BTN_REQUESTS)], [KeyboardButton(BTN_MONEY)], [KeyboardButton(BTN_PHONES)]],
+    resize_keyboard=True, is_persistent=True,
+)
+OWNER_KB = ReplyKeyboardMarkup(
+    [[KeyboardButton(BTN_REQUESTS)], [KeyboardButton(BTN_MONEY)], [KeyboardButton(BTN_PHONES)],
+     [KeyboardButton(BTN_STATS)]],
     resize_keyboard=True, is_persistent=True,
 )
 PHONES_KB = ReplyKeyboardMarkup(
@@ -386,6 +395,55 @@ def build_users_report(day: str) -> list[str]:
     return lines
 
 
+def stats_title(day: str) -> str:
+    d = date.fromisoformat(day)
+    today = datetime.now(TZ).date()
+    if d == today:
+        return "Статистика бота за сегодня"
+    if d == today - timedelta(days=1):
+        return "Статистика бота за вчера"
+    return "Статистика бота"
+
+
+def stats_kb(day: str) -> InlineKeyboardMarkup:
+    """Под сводкой: «Кто заходил» и переход на соседние дни."""
+    d = date.fromisoformat(day)
+    today = datetime.now(TZ).date()
+    nav = []
+    prev = d - timedelta(days=1)
+    if prev >= today - timedelta(days=STATS_KEEP_DAYS):
+        nav.append(InlineKeyboardButton(f"◀️ {prev:%d.%m}", callback_data=f"stats:sum:{prev.isoformat()}"))
+    if d < today:
+        nxt = d + timedelta(days=1)
+        label = "Сегодня" if nxt == today else f"{nxt:%d.%m}"
+        nav.append(InlineKeyboardButton(f"{label} ▶️", callback_data=f"stats:sum:{nxt.isoformat()}"))
+    rows = [[InlineKeyboardButton("👤 Кто заходил", callback_data=f"stats:users:{day}")]]
+    if nav:
+        rows.append(nav)
+    return InlineKeyboardMarkup(rows)
+
+
+async def send_stats(bot, chat_id: int, day: str) -> None:
+    text = build_report(day, stats_title(day))
+    if day == datetime.now(TZ).strftime("%Y-%m-%d"):
+        text += f"\n\n<i>Ежедневный отчёт за вчера приходит в {REPORT_HOUR:02d}:00.</i>"
+    await bot.send_message(chat_id, text, parse_mode=HTML, reply_markup=stats_kb(day))
+
+
+async def send_users(bot, chat_id: int, day: str) -> None:
+    """Кто заходил за день; длинный список режется по лимиту Telegram (4096 символов)."""
+    lines = build_users_report(day)
+    chunk = f"👤 <b>Кто заходил · {date.fromisoformat(day):%d.%m.%Y}</b> (последний заход · разделы):\n"
+    if not lines:
+        chunk += "\nНикто не заходил."
+    for line in lines:
+        if len(chunk) + len(line) + 2 > 3900:
+            await bot.send_message(chat_id, chunk, parse_mode=HTML, disable_web_page_preview=True)
+            chunk = ""
+        chunk += "\n" + line
+    await bot.send_message(chat_id, chunk, parse_mode=HTML, disable_web_page_preview=True)
+
+
 async def send_daily_report(bot, day: str) -> None:
     text = build_report(day, "Статистика бота за вчера")
     purge_old_visits()
@@ -393,7 +451,7 @@ async def send_daily_report(bot, day: str) -> None:
     await backup_to_admins(bot)  # статистика попадает в закреплённую копию
     for admin_id in sorted(ADMIN_IDS):
         try:
-            await bot.send_message(admin_id, text, parse_mode=HTML)
+            await bot.send_message(admin_id, text, parse_mode=HTML, reply_markup=stats_kb(day))
         except TelegramError as e:
             log.warning("Отчёт не отправлен %s: %s", admin_id, e)
     log.info("Статистика: отчёт за %s отправлен", day)
@@ -596,6 +654,9 @@ ACCESS_TTL = 600
 
 
 async def is_member(bot, uid: int) -> bool:
+    """Участник канала дома. Владельцу бота (ADMIN_IDS) доступ открыт всегда."""
+    if uid in ADMIN_IDS:
+        return True
     cached = _access.get(uid)
     if cached and time.time() - cached[1] < ACCESS_TTL:
         return cached[0]
@@ -608,6 +669,16 @@ async def is_member(bot, uid: int) -> bool:
         ok = False
     _access[uid] = (ok, time.time())
     return ok
+
+
+def is_owner(uid: int) -> bool:
+    """Владелец бота — Telegram ID из переменной ADMIN_IDS."""
+    return uid in ADMIN_IDS
+
+
+def kb_for(uid: int) -> ReplyKeyboardMarkup:
+    """Главное меню: у владельца бота — с кнопкой «Статистика»."""
+    return OWNER_KB if is_owner(uid) else MAIN_KB
 
 
 # ───────────────────────── Обработчики ─────────────────────────
@@ -665,7 +736,7 @@ async def send_month(bot, chat_id: int, ym: Month) -> None:
     kb = months_kb(ym)
     for i, chunk in enumerate(chunks):
         last = i == len(chunks) - 1
-        await bot.send_message(chat_id, chunk, parse_mode=HTML, reply_markup=kb if last else MAIN_KB)
+        await bot.send_message(chat_id, chunk, parse_mode=HTML, reply_markup=kb if last else kb_for(chat_id))
 
 
 async def show_requests(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -693,16 +764,16 @@ async def on_month(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def show_money(update: Update):
     value = await asyncio.to_thread(fetch_money_left)
     text = f"💵 {esc(value)} грн." if value else "Не удалось получить данные, попробуйте позже."
-    await update.message.reply_text(text, reply_markup=MAIN_KB)
+    await update.message.reply_text(text, reply_markup=kb_for(update.effective_user.id))
 
 
 async def call_phone(update: Update, label: str):
     phone, name = PHONES[label]
     if not phone:
-        await update.message.reply_text("Номер не указан.", reply_markup=MAIN_KB)
+        await update.message.reply_text("Номер не указан.", reply_markup=kb_for(update.effective_user.id))
         return
     # Карточка контакта: по нажатию Telegram сразу предлагает позвонить
-    await update.message.reply_contact(phone_number=phone, first_name=name, reply_markup=MAIN_KB)
+    await update.message.reply_contact(phone_number=phone, first_name=name, reply_markup=kb_for(update.effective_user.id))
 
 
 def text_section(text: str) -> str:
@@ -728,6 +799,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "⛔ Бот доступен только участникам канала «Канал новостей дома ул. Керченская 11»."
         )
         return
+    if text == BTN_STATS and is_owner(user.id):
+        await send_stats(context.bot, user.id, datetime.now(TZ).strftime("%Y-%m-%d"))
+        return
     record_visit(user, text_section(text))
     if text == BTN_REQUESTS:
         await show_requests(update, context)
@@ -738,7 +812,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif text in PHONES:
         await call_phone(update, text)
     else:  # «Назад», /start и любой другой текст — главное меню
-        await update.message.reply_text("Выберите действие:", reply_markup=MAIN_KB)
+        await update.message.reply_text("Выберите действие:", reply_markup=kb_for(user.id))
 
 
 async def cmd_post_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -762,25 +836,25 @@ async def cmd_post_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/stats — статистика за сегодня на текущий момент (только для ADMIN_IDS)."""
-    if update.effective_user.id not in ADMIN_IDS:
+    """/stats — то же, что кнопка «📊 Статистика» (только владельцу бота)."""
+    if not is_owner(update.effective_user.id):
         return
-    today = datetime.now(TZ).strftime("%Y-%m-%d")
-    text = build_report(today, "Статистика бота за сегодня")
-    text += f"\n\n<i>Ежедневный отчёт за вчера приходит в {REPORT_HOUR:02d}:00.</i>"
-    await update.message.reply_text(text, parse_mode=HTML)
+    await send_stats(context.bot, update.effective_user.id, datetime.now(TZ).strftime("%Y-%m-%d"))
 
-    users = build_users_report(today)
-    if not users:
+
+async def on_stats_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Кнопки под сводкой: stats:sum:<день> — сводка за день, stats:users:<день> — кто заходил."""
+    query = update.callback_query
+    if not is_owner(update.effective_user.id):
+        await query.answer("⛔ Статистика доступна только владельцу бота.", show_alert=True)
         return
-    # Список может быть длинным — режем по лимиту Telegram (4096 символов)
-    chunk = "👤 <b>Кто заходил сегодня</b> (последний заход · разделы):\n"
-    for line in users:
-        if len(chunk) + len(line) + 2 > 3900:
-            await update.message.reply_text(chunk, parse_mode=HTML, disable_web_page_preview=True)
-            chunk = ""
-        chunk += "\n" + line
-    await update.message.reply_text(chunk, parse_mode=HTML, disable_web_page_preview=True)
+    _, kind, day = query.data.split(":", 2)
+    await query.answer()
+    chat_id = update.effective_chat.id
+    if kind == "users":
+        await send_users(context.bot, chat_id, day)
+    else:
+        await send_stats(context.bot, chat_id, day)
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -857,6 +931,7 @@ def main():
     app.add_handler(CommandHandler("stats", cmd_stats, filters=private))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & private, on_text))
     app.add_handler(CallbackQueryHandler(on_month, pattern=r"^month:\d{4}-\d{2}$"))
+    app.add_handler(CallbackQueryHandler(on_stats_button, pattern=r"^stats:(sum|users):\d{4}-\d{2}-\d{2}$"))
     app.add_error_handler(on_error)
 
     log.info("Бот запущен. БД: %s", DB_PATH)
