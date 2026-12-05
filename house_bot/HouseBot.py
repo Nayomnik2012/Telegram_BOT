@@ -90,19 +90,23 @@ KEEPALIVE_URL = os.environ.get("KEEPALIVE_URL") or os.environ.get("RENDER_EXTERN
 KEEPALIVE_INTERVAL = 300
 BACKUP_PREFIX = "house-backup-"
 
-BTN_REQUESTS = "📝 Показать все заявки по дому"
-BTN_MONEY = "💵 Остаток денег на нужды дома"
+BTN_REQUESTS = "📝 Заявки по дому"
+BTN_MONEY = "💵 Остаток денег"
+# Старые надписи: у кого на экране ещё прежнее меню, кнопки продолжают работать
+REQUESTS_TEXTS = {BTN_REQUESTS, "📝 Показать все заявки по дому"}
+MONEY_TEXTS = {BTN_MONEY, "💵 Остаток денег на нужды дома"}
 BTN_PHONES = "📞 Телефоны"
 BTN_BACK = "⬅️ Назад"
 BTN_STATS = "📊 Статистика"  # видна только владельцу бота
 
 MAIN_KB = ReplyKeyboardMarkup(
-    [[KeyboardButton(BTN_REQUESTS)], [KeyboardButton(BTN_MONEY)], [KeyboardButton(BTN_PHONES)]],
+    [[KeyboardButton(BTN_REQUESTS), KeyboardButton(BTN_MONEY)],
+     [KeyboardButton(BTN_PHONES)]],
     resize_keyboard=True, is_persistent=True,
 )
 OWNER_KB = ReplyKeyboardMarkup(
-    [[KeyboardButton(BTN_REQUESTS)], [KeyboardButton(BTN_MONEY)], [KeyboardButton(BTN_PHONES)],
-     [KeyboardButton(BTN_STATS)]],
+    [[KeyboardButton(BTN_REQUESTS), KeyboardButton(BTN_MONEY)],
+     [KeyboardButton(BTN_PHONES), KeyboardButton(BTN_STATS)]],
     resize_keyboard=True, is_persistent=True,
 )
 PHONES_KB = ReplyKeyboardMarkup(
@@ -779,9 +783,9 @@ async def call_phone(update: Update, label: str):
 def text_section(text: str) -> str:
     if text.startswith("/start"):
         return "start"
-    if text == BTN_REQUESTS:
+    if text in REQUESTS_TEXTS:
         return "requests"
-    if text == BTN_MONEY:
+    if text in MONEY_TEXTS:
         return "money"
     if text == BTN_PHONES:
         return "phones"
@@ -803,9 +807,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_stats(context.bot, user.id, datetime.now(TZ).strftime("%Y-%m-%d"))
         return
     record_visit(user, text_section(text))
-    if text == BTN_REQUESTS:
+    if text in REQUESTS_TEXTS:
         await show_requests(update, context)
-    elif text == BTN_MONEY:
+    elif text in MONEY_TEXTS:
         await show_money(update)
     elif text == BTN_PHONES:
         await update.message.reply_text("Выберите:", reply_markup=PHONES_KB)
