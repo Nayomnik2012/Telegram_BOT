@@ -24,8 +24,10 @@ Telegram-бот дома ул. Керченская 11.
 Статистика: бот записывает, кто и какие разделы открывает. Каждый день в 10:00 (Киев)
 админам приходит отчёт за вчера: уникальные пользователи, новые, заходы по разделам.
 Действия самих админов в статистику не попадают (STATS_EXCLUDE_ADMINS=0 — учитывать).
-Журнал посещений хранится 90 дней. После отчёта база копируется админам, чтобы
-статистика не пропала при сбросе диска на Render.
+Журнал посещений хранится 90 дней. База копируется админам после отчёта, при изменении
+заявок и при остановке бота (деплой/рестарт на Render), чтобы статистика не пропала
+при сбросе диска. После старта бот восстанавливает всё из закреплённой копии.
+В чате у админа хранится только последняя копия, предыдущая удаляется.
 """
 
 import asyncio
@@ -89,6 +91,7 @@ PHONES = {
 KEEPALIVE_URL = os.environ.get("KEEPALIVE_URL") or os.environ.get("RENDER_EXTERNAL_URL", "")
 KEEPALIVE_INTERVAL = 300
 BACKUP_PREFIX = "house-backup-"
+SHUTDOWN_CATCH_SECONDS = 300  # сколько после старта ждать копию от останавливаемого экземпляра
 
 BTN_REQUESTS = "📝 Заявки по дому"
 BTN_MONEY = "💵 Остаток денег"
@@ -601,50 +604,149 @@ def make_snapshot() -> bytes:
         return path.read_bytes()
 
 
+_backup_lock = asyncio.Lock()
+
+
 async def backup_to_admins(bot) -> None:
-    """Отправляет копию базы админам и закрепляет её (предыдущую открепляет)."""
+    """Отправляет копию базы админам и закрепляет её. Предыдущую копию удаляет,
+    чтобы в чате оставалась только последняя (Telegram даёт боту удалять свои
+    сообщения в течение 48 часов; если старше — просто открепляет)."""
     if db_is_empty():
         return
-    snapshot = make_snapshot()
-    stamp = datetime.now(TZ).strftime("%Y%m%d-%H%M%S")
-    for admin_id in sorted(ADMIN_IDS):
+    async with _backup_lock:
+        snapshot = make_snapshot()
+        stamp = datetime.now(TZ).strftime("%Y%m%d-%H%M%S")
+        for admin_id in sorted(ADMIN_IDS):
+            try:
+                msg = await bot.send_document(
+                    admin_id, document=snapshot, filename=f"{BACKUP_PREFIX}{stamp}.db",
+                    caption=f"💾 Автокопия базы бота дома · {stamp}", disable_notification=True,
+                )
+                await bot.pin_chat_message(admin_id, msg.message_id, disable_notification=True)
+                old = get_setting(f"backup_msg:{admin_id}")
+                set_setting(f"backup_msg:{admin_id}", str(msg.message_id))
+                if old and old != str(msg.message_id):
+                    await drop_backup_message(bot, admin_id, int(old))
+            except (TelegramError, ValueError) as e:
+                log.warning("Копия не отправлена %s: %s", admin_id, e)
+
+
+async def drop_backup_message(bot, admin_id: int, message_id: int) -> None:
+    try:
+        await bot.delete_message(admin_id, message_id)
+    except TelegramError:
         try:
-            msg = await bot.send_document(
-                admin_id, document=snapshot, filename=f"{BACKUP_PREFIX}{stamp}.db",
-                caption=f"💾 Автокопия базы бота дома · {stamp}", disable_notification=True,
-            )
-            await bot.pin_chat_message(admin_id, msg.message_id, disable_notification=True)
-            old = get_setting(f"backup_msg:{admin_id}")
-            if old:
-                try:
-                    await bot.unpin_chat_message(admin_id, int(old))
-                except (TelegramError, ValueError):
-                    pass
-            set_setting(f"backup_msg:{admin_id}", str(msg.message_id))
-        except TelegramError as e:
-            log.warning("Копия не отправлена %s: %s", admin_id, e)
+            await bot.unpin_chat_message(admin_id, message_id)
+        except TelegramError:
+            pass
+
+
+def merge_from_file(path: Path) -> int:
+    """Вливает в текущую базу данные из копии: заявки, визиты, пользователей.
+    Ничего из уже записанного не теряется, дубли визитов не создаются.
+    Возвращает число добавленных визитов."""
+    db.execute("ATTACH DATABASE ? AS src", (str(path),))
+    try:
+        db.execute(
+            "INSERT INTO requests (id, received_date, content, street, house, status, organization, result) "
+            "SELECT id, received_date, content, street, house, status, organization, result FROM src.requests "
+            "WHERE true ON CONFLICT(id) DO UPDATE SET received_date=excluded.received_date, "
+            "content=excluded.content, street=excluded.street, house=excluded.house, "
+            "status=excluded.status, organization=excluded.organization, result=excluded.result"
+        )
+        added = db.execute(
+            "INSERT INTO visits (ts, day, user_id, section) "
+            "SELECT s.ts, s.day, s.user_id, s.section FROM src.visits s WHERE NOT EXISTS ("
+            "SELECT 1 FROM visits v WHERE v.ts=s.ts AND v.user_id=s.user_id AND v.section=s.section)"
+        ).rowcount
+        db.execute(
+            "INSERT INTO bot_users (user_id, first_seen, last_seen, username, full_name) "
+            "SELECT user_id, first_seen, last_seen, username, full_name FROM src.bot_users WHERE true "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "first_seen=MIN(bot_users.first_seen, excluded.first_seen), "
+            "username=CASE WHEN excluded.last_seen > bot_users.last_seen THEN excluded.username ELSE bot_users.username END, "
+            "full_name=CASE WHEN excluded.last_seen > bot_users.last_seen THEN excluded.full_name ELSE bot_users.full_name END, "
+            "last_seen=MAX(bot_users.last_seen, excluded.last_seen)"
+        )
+        db.execute(
+            "INSERT INTO settings (key, value) SELECT key, value FROM src.settings "
+            "WHERE key NOT LIKE 'backup_msg:%' AND true "
+            "ON CONFLICT(key) DO UPDATE SET value=CASE WHEN settings.key='stats_report_day' "
+            "THEN MAX(settings.value, excluded.value) ELSE settings.value END"
+        )
+        db.commit()
+    finally:
+        db.execute("DETACH DATABASE src")
+    return added
+
+
+async def pinned_backup(bot, admin_id: int):
+    """Закреплённая у админа копия: (message_id, document) или None."""
+    chat = await bot.get_chat(admin_id)
+    pm = chat.pinned_message
+    doc = pm.document if pm else None
+    if not doc or not (doc.file_name or "").startswith(BACKUP_PREFIX):
+        return None
+    return pm.message_id, doc
+
+
+async def download_backup(bot, doc) -> Path:
+    path = Path(tempfile.mkdtemp()) / "pinned.db"
+    await (await bot.get_file(doc.file_id)).download_to_drive(path)
+    return path
+
+
+async def catch_shutdown_backup(bot) -> None:
+    """При деплое Render сначала запускает новый экземпляр, и только потом останавливает
+    старый. Старый при остановке присылает свежую копию — подхватываем её и вливаем
+    в базу, чтобы не потерять визиты, записанные после прошлой копии."""
+    deadline = time.monotonic() + SHUTDOWN_CATCH_SECONDS
+    while time.monotonic() < deadline:
+        await asyncio.sleep(10)
+        try:
+            fresh = []
+            for admin_id in sorted(ADMIN_IDS):
+                found = await pinned_backup(bot, admin_id)
+                if found and str(found[0]) != get_setting(f"backup_msg:{admin_id}"):
+                    fresh.append((admin_id, *found))
+            if not fresh:
+                continue
+            added = merge_from_file(await download_backup(bot, fresh[0][2]))
+            for admin_id, message_id, _ in fresh:
+                set_setting(f"backup_msg:{admin_id}", str(message_id))
+            log.info("Влита копия от остановленного экземпляра: +%s визитов", added)
+            await backup_to_admins(bot)  # одна общая копия вместо копии старого экземпляра
+            return
+        except Exception as e:
+            log.warning("Не удалось подхватить копию старого экземпляра: %s", e)
 
 
 async def restore_on_startup(bot) -> None:
     """Пустая база (сброс на Render) -> восстанавливаемся из закреплённой копии."""
     if not db_is_empty():
         return
+    pinned = {}
     for admin_id in sorted(ADMIN_IDS):
         try:
-            chat = await bot.get_chat(admin_id)
-            pm = chat.pinned_message
-            doc = pm.document if pm else None
-            if not doc or not (doc.file_name or "").startswith(BACKUP_PREFIX):
-                continue
-            path = Path(tempfile.mkdtemp()) / "pinned.db"
-            await (await bot.get_file(doc.file_id)).download_to_drive(path)
+            found = await pinned_backup(bot, admin_id)
+            if found:
+                pinned[admin_id] = found
+        except Exception as e:
+            log.warning("Закреплённая копия у %s недоступна: %s", admin_id, e)
+    for admin_id, (message_id, doc) in pinned.items():
+        try:
+            path = await download_backup(bot, doc)
             src = sqlite3.connect(path)
             try:
                 src.backup(db)
             finally:
                 src.close()
             ensure_schema()
-            log.info("База восстановлена из закреплённой копии у %s", admin_id)
+            # Копия делалась до своей отправки, поэтому id её сообщения в ней нет:
+            # запоминаем, чтобы при следующей копии удалить именно её.
+            for aid, (mid, _) in pinned.items():
+                set_setting(f"backup_msg:{aid}", str(mid))
+            log.info("База восстановлена из закреплённой копии у %s (визиты, пользователи, заявки)", admin_id)
             return
         except Exception as e:
             log.warning("Закреплённая копия у %s недоступна: %s", admin_id, e)
@@ -920,6 +1022,21 @@ async def post_init(app: Application) -> None:
     log.info("Опрос 1551 в %s (Киев)", ", ".join(f"{h:02d}:00" for h in POLL_HOURS))
     app.bot_data["report_task"] = asyncio.create_task(report_loop(app.bot))
     log.info("Отчёт статистики админам ежедневно в %02d:00 (Киев)", REPORT_HOUR)
+    app.bot_data["catch_task"] = asyncio.create_task(catch_shutdown_backup(app.bot))
+
+
+async def post_stop(app: Application) -> None:
+    """Render перед перезапуском/деплоем шлёт SIGTERM: успеваем сохранить свежую копию,
+    чтобы статистика за день не пропала вместе с диском."""
+    for key in ("poll_task", "report_task", "catch_task"):
+        task = app.bot_data.get(key)
+        if task:
+            task.cancel()
+    try:
+        await asyncio.wait_for(backup_to_admins(app.bot), timeout=20)
+        log.info("Копия базы перед остановкой отправлена")
+    except Exception:
+        log.exception("Копия перед остановкой не удалась")
 
 
 def main():
@@ -929,7 +1046,7 @@ def main():
     start_keepalive()
 
     private = filters.ChatType.PRIVATE
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).post_stop(post_stop).build()
     app.add_handler(CommandHandler("start", on_text, filters=private))
     app.add_handler(CommandHandler("post_menu", cmd_post_menu, filters=private))
     app.add_handler(CommandHandler("stats", cmd_stats, filters=private))
